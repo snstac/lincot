@@ -17,21 +17,42 @@
 """Tolerant readers for numeric LINCOT settings."""
 
 import logging
+import math
 from configparser import SectionProxy
-from typing import Callable, Optional, TypeVar, Union
+from typing import Optional, Union, overload
 
-Number = TypeVar("Number", int, float)
+Config = Union[dict, SectionProxy, None]
 
 _logger = logging.getLogger(__name__)
 
 
+@overload
 def config_number(
-    config: Union[dict, SectionProxy, None],
+    config: Config,
     key: str,
-    default: Number,
-    cast: Callable[[str], Number] = float,
-    minimum: Optional[Number] = None,
-) -> Number:
+    default: int,
+    cast: type[int],
+    minimum: Optional[int] = None,
+) -> int: ...
+
+
+@overload
+def config_number(
+    config: Config,
+    key: str,
+    default: float,
+    cast: type[float] = float,
+    minimum: Optional[float] = None,
+) -> float: ...
+
+
+def config_number(
+    config: Config,
+    key: str,
+    default: float,
+    cast: Union[type[int], type[float]] = float,
+    minimum: Optional[float] = None,
+) -> float:
     """Return ``config[key]`` as a number, or ``default`` if unset or invalid.
 
     /etc/default/lincot is a systemd EnvironmentFile edited by hand and by the
@@ -47,6 +68,8 @@ def config_number(
             value = cast(raw)
         else:
             value = cast(str(raw).strip())
+        if not math.isfinite(value):
+            raise ValueError
     except (ValueError, OverflowError):
         _logger.warning("Ignoring invalid %s=%r; using %s", key, raw, default)
         return default

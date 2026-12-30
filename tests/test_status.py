@@ -28,18 +28,10 @@ import json
 import logging
 import os
 
+import pytak
 import pytest
 
-import pytak
-
 from lincot import classes
-
-
-needs_statuswriter = pytest.mark.skipif(
-    not hasattr(pytak, "StatusWriter"),
-    reason="installed pytak has no StatusWriter (pre-7.4.0)",
-)
-
 
 # A real gpsd TPV with a 3D fix, as gpspipe -w -n emits it.
 TPV_3D = {
@@ -87,7 +79,6 @@ def _doc(worker):
         return json.load(handle)
 
 
-@needs_statuswriter
 class TestStatusSurface:
     """What the Cockpit plugin reads out of /run/lincot/status.json.
 
@@ -141,6 +132,7 @@ class TestStatusSurface:
     def test_static_position_is_labelled_as_such(self, tmp_path):
         """An operator must be able to tell a configured position from a fix."""
         worker = _worker(tmp_path, source="static")
+        worker.config.update(STATIC_LAT="1.0", STATIC_LON="2.0")
         asyncio.run(
             worker.handle_data(
                 {"class": "TPV", "lat": 1.0, "lon": 2.0, "altHAE": "9999999.0"}
@@ -256,7 +248,6 @@ class TestStatusSurface:
         assert _doc(worker)["counters"]["rx"] == 2
 
 
-@needs_statuswriter
 class TestStatusHeartbeat:
     """POLL_INTERVAL defaults to 61s; the UI must not read that as wedged."""
 
@@ -322,8 +313,6 @@ class TestStatusDegradesVisibly:
         assert sent == [b"<event/>"]
 
     def test_real_writer_used_when_available(self):
-        if classes._StatusWriter is None:
-            pytest.skip("installed pytak has no StatusWriter")
         assert not isinstance(classes.make_status("x", "0"), classes._NoStatus)
 
 

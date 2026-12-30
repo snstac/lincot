@@ -16,9 +16,9 @@
 
 """Build CoT remarks and related URLs for edge nodes."""
 
-from configparser import SectionProxy
 import shlex
 import subprocess
+from configparser import SectionProxy
 from typing import Union
 from urllib.parse import urlparse
 
@@ -27,6 +27,7 @@ import pytak
 import lincot
 from lincot.identity import get_hostname, get_machine_id
 from lincot.network import get_host_ip, is_localhost_host
+from lincot.settings import config_number
 
 
 def _cockpit_host(_config: Union[dict, SectionProxy, None]) -> str:
@@ -62,13 +63,12 @@ def _extra_from_command(config: Union[dict, SectionProxy, None]) -> str:
     command = str(config.get("REMARKS_EXTRA_CMD") or "").strip()
     if not command:
         return ""
-    try:
-        timeout = float(
-            config.get("REMARKS_EXTRA_CMD_TIMEOUT")
-            or lincot.DEFAULT_REMARKS_EXTRA_CMD_TIMEOUT
-        )
-    except (TypeError, ValueError):
-        timeout = lincot.DEFAULT_REMARKS_EXTRA_CMD_TIMEOUT
+    timeout = config_number(
+        config,
+        "REMARKS_EXTRA_CMD_TIMEOUT",
+        lincot.DEFAULT_REMARKS_EXTRA_CMD_TIMEOUT,
+        minimum=0.001,
+    )
     try:
         run = subprocess.run(
             shlex.split(command),

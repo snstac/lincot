@@ -19,13 +19,100 @@
 import json
 import math
 from configparser import SectionProxy
+from datetime import datetime, timezone
 from typing import Any, Dict, Iterable, Optional, Union
+
+from lincot.settings import Config, config_number
 
 # Satellite/DOP fields worth lifting out of the gpsd SKY report.
 SKY_FIELDS = ("hdop", "pdop", "vdop", "gdop", "nSat", "uSat")
+UNKNOWN = "9999999.0"
 
 
-def merge_sky(gps_info: Dict[str, Any], sky_lines: Iterable[str]) -> Dict[str, Any]:
+def finite(value: object) -> Optional[float]:
+    """Parse numeric fields without accepting JSON booleans as 0 or 1."""
+    if isinstance(value, bool) or not isinstance(value, (str, int, float)):
+        return None
+    try:
+        number = float(value)
+    except (ValueError, OverflowError):
+        return None
+    return number if math.isfinite(number) else None
+
+
+def coordinates(lat: object, lon: object) -> Optional[tuple[float, float]]:
+    """Only accept complete positions that survive PyTAK's four-place truncation."""
+    y, x = finite(lat), finite(lon)
+    if y is None or x is None or abs(y) > 90 or abs(x) > 180:
+        return None
+    if abs(y) < 0.0001 and abs(x) < 0.0001:
+        return None
+    return y, x
+
+
+def fix_kind(tpv: dict) -> str:
+    mode = tpv.get("mode")
+    if isinstance(mode, int) and mode in (2, 3):
+        return f"{mode}D"
+    return "none"
+
+
+def current_fix(tpv: dict, config: Config) -> bool:
+    """Require lock and reject delayed, malformed or future-dated observations."""
+    if fix_kind(tpv) == "none" or tpv.get("status") in (0, 8):
+        return False
+    # Some gpsd receivers lack a clock. Never reuse a previous poll's fix.
+    if "time" not in tpv:
+        return True
+    stamp = tpv["time"]
+    if not isinstance(stamp, str):
+        return False
+    try:
+        observed = datetime.fromisoformat(
+            stamp.removesuffix("Z") + "+00:00" if stamp.endswith("Z") else stamp
+        )
+        age = (datetime.now(timezone.utc) - observed).total_seconds()
+    except (ValueError, TypeError, OverflowError):
+        return False
+    return -5 <= age <= config_number(config, "GPS_MAX_AGE", 120.0, minimum=0.001)
+
+
+def clean_tpv(tpv: dict) -> dict:
+    """Drop unusable telemetry before it reaches XML or status JSON."""
+    result = tpv.copy()
+    for key in (
+        "lat",
+        "lon",
+        "altHAE",
+        "altMSL",
+        "epx",
+        "epy",
+        "eph",
+        "epv",
+        "speed",
+        "track",
+        *SKY_FIELDS,
+    ):
+        if key not in result:
+            continue
+        number = finite(result[key])
+        if (
+            number is None
+            or (number < 0 and key not in ("lat", "lon", "altHAE", "altMSL"))
+            or (key == "track" and number > 360)
+            or (key in ("altHAE", "altMSL", "epv") and tpv.get("mode") == 2)
+        ):
+            del result[key]
+        elif key in ("nSat", "uSat"):
+            result[key] = int(number)
+        else:
+            result[key] = number
+    return result
+
+
+def merge_sky(
+    gps_info: Dict[str, Any], sky_lines: Optional[Iterable[Union[str, dict]]]
+) -> Dict[str, Any]:
     """Merge satellite/DOP quality from gpsd SKY reports into a TPV dict.
 
     gpsd emits SKY in two flavors: a full sky view carrying ``satellites`` (and
@@ -38,17 +125,24 @@ def merge_sky(gps_info: Dict[str, Any], sky_lines: Iterable[str]) -> Dict[str, A
     """
     for line in sky_lines or []:
         try:
-            sky = json.loads(line)
-        except (json.JSONDecodeError, TypeError):
+            sky = json.loads(line) if isinstance(line, str) else line
+        except (ValueError, RecursionError):
+            continue
+        if not isinstance(sky, dict) or sky.get("class") != "SKY":
+            continue
+        if gps_info.get("device") and sky.get("device") not in (
+            None,
+            gps_info["device"],
+        ):
             continue
 
         for key in SKY_FIELDS:
             val = sky.get(key)
-            if val is not None:
+            if finite(val) is not None:
                 gps_info[key] = val
 
         sats = sky.get("satellites")
-        if isinstance(sats, list) and sats:
+        if isinstance(sats, list) and sats and all(isinstance(s, dict) for s in sats):
             gps_info.setdefault("nSat", len(sats))
             if gps_info.get("uSat") is None:
                 gps_info["uSat"] = sum(1 for s in sats if s.get("used"))
@@ -69,10 +163,7 @@ def static_position_configured(config: Union[dict, SectionProxy, None]) -> bool:
     lat = config.get("STATIC_LAT")
     lon = config.get("STATIC_LON")
     return bool(
-        lat is not None
-        and lon is not None
-        and str(lat).strip()
-        and str(lon).strip()
+        lat is not None and lon is not None and str(lat).strip() and str(lon).strip()
     )
 
 
@@ -81,20 +172,15 @@ def static_tpv(config: Union[dict, SectionProxy, None]) -> Optional[dict]:
     if not static_position_configured(config):
         return None
     config = config or {}
-    try:
-        lat = float(config.get("STATIC_LAT"))
-        lon = float(config.get("STATIC_LON"))
-    except ValueError:
+    coords = coordinates(config.get("STATIC_LAT"), config.get("STATIC_LON"))
+    if coords is None:
         return None
-    if not (math.isfinite(lat) and math.isfinite(lon)):
-        return None
-    if not (-90.0 <= lat <= 90.0 and -180.0 <= lon <= 180.0):
-        return None
+    lat, lon = coords
     return {
         "class": "TPV",
         "lat": lat,
         "lon": lon,
-        "altHAE": config.get("STATIC_HAE") or "9999999.0",
+        "altHAE": first_present(config.get("STATIC_HAE"), UNKNOWN),
         "track": config.get("STATIC_COURSE") or "0.0",
         "speed": config.get("STATIC_SPEED") or "0.0",
     }

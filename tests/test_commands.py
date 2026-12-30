@@ -17,11 +17,30 @@
 """Command line entry point tests."""
 
 import runpy
+import signal
 import sys
 
 import pytak
 
 from lincot import commands
+
+
+def test_sigterm_unwinds_cli_and_restores_handler(monkeypatch):
+    previous = signal.getsignal(signal.SIGTERM)
+    stopped = []
+
+    def run(_app):
+        try:
+            handler = signal.getsignal(signal.SIGTERM)
+            assert handler == signal.default_int_handler
+            handler(signal.SIGTERM, None)
+        finally:
+            stopped.append(True)
+
+    monkeypatch.setattr(pytak, "cli", run)
+    commands.main()
+    assert stopped == [True]
+    assert signal.getsignal(signal.SIGTERM) == previous
 
 
 def test_main_calls_pytak_cli(monkeypatch):

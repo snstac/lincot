@@ -16,29 +16,38 @@
 
 """LINCOT Class Definitions."""
 
+from __future__ import annotations
+
 import asyncio
 import json
 import os
 import signal
 import time
 import xml.etree.ElementTree as ET
-from typing import Optional
+from importlib.util import find_spec
+from multiprocessing.queues import Queue
+from typing import Optional, Union
 
 import pytak
 
 import lincot
+from lincot.nmea import parse_nmea
 from lincot.position import (
+    UNKNOWN,
+    clean_tpv,
+    coordinates,
+    current_fix,
     first_present,
     merge_sky,
     static_position_configured,
     static_tpv,
 )
-from lincot.settings import config_number
+from lincot.position import fix_kind as _fix_kind
+from lincot.settings import Config, config_number
 
-try:
-    import gpsd as _gpsd
-except ImportError:
-    _gpsd = None
+# Retain the previous opt-in for hosts with gpsd-py3 installed. Its synchronous
+# global socket has no timeout, so use a cancellable connection for each poll.
+_GPSD_DEFAULT = find_spec("gpsd") is not None
 
 
 class _NoStatus:
@@ -56,25 +65,25 @@ class _NoStatus:
     rendering an empty feed as though the GPS were merely searching.
     """
 
-    def count(self, *args, **kwargs) -> None:
+    def count(self, *args: object, **kwargs: object) -> None:
         return None
 
-    def record(self, *args, **kwargs) -> None:
+    def record(self, *args: object, **kwargs: object) -> None:
         return None
 
-    def set(self, *args, **kwargs) -> None:
+    def set(self, *args: object, **kwargs: object) -> None:
         return None
 
-    def set_health(self, *args, **kwargs) -> None:
+    def set_health(self, *args: object, **kwargs: object) -> None:
         return None
 
-    def set_input(self, *args, **kwargs) -> None:
+    def set_input(self, *args: object, **kwargs: object) -> None:
         return None
 
-    def set_output(self, *args, **kwargs) -> None:
+    def set_output(self, *args: object, **kwargs: object) -> None:
         return None
 
-    def write(self, *args, **kwargs) -> bool:
+    def write(self, *args: object, **kwargs: object) -> bool:
         return False
 
 
@@ -83,16 +92,41 @@ class _NoStatus:
 _StatusWriter = getattr(pytak, "StatusWriter", None)
 
 
-def make_status(app_name: str, version: str):
+def make_status(app_name: str, version: str) -> Union[_NoStatus, pytak.StatusWriter]:
     """Return a status writer, or a no-op if this pytak has none."""
     if _StatusWriter is None:
         return _NoStatus()
     return _StatusWriter(app_name, version=version)
 
 
-def _fix_kind(gps_info: dict) -> str:
-    """gpsd TPV mode as the string the CoT __gps detail already uses."""
-    return {2: "2D", 3: "3D"}.get(gps_info.get("mode"), "none")
+def _sample(output: str) -> tuple[Optional[dict], str]:
+    """Keep the last position report, including explicit loss of lock."""
+    tpv = None
+    sky = []
+    reason = "no_tpv"
+    for line in output.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        if line.startswith("$"):
+            sentence = parse_nmea(line)
+            if sentence is not None:
+                tpv = sentence
+            continue
+        try:
+            record = json.loads(line)
+        except (ValueError, RecursionError):
+            reason = "bad_json"
+            continue
+        if not isinstance(record, dict):
+            continue
+        if record.get("class") == "TPV":
+            tpv = record
+        elif record.get("class") == "SKY":
+            sky.append(record)
+    if tpv is not None:
+        merge_sky(tpv, sky)
+    return tpv, reason
 
 
 class LincotWorker(pytak.QueueWorker):
@@ -102,7 +136,7 @@ class LincotWorker(pytak.QueueWorker):
     # source even if it is driven directly (tests, or a future caller).
     _position_source = "gpsd"
 
-    def __init__(self, queue, config):
+    def __init__(self, queue: Union[asyncio.Queue, Queue], config: Config) -> None:
         """Initialize this class."""
         super().__init__(queue, config)
         if static_position_configured(config):
@@ -119,13 +153,14 @@ class LincotWorker(pytak.QueueWorker):
         self.status.set_input(source=self._position_source)
         self.status.set_output("connected")
 
-    async def handle_data(self, data) -> None:
+    async def handle_data(self, data: object) -> None:
         """Handle received GPS Info data."""
-        if not data:
+        if not isinstance(data, dict) or not data:
             # Nothing was read. Deliberately NOT counted as received, so a
             # receiver producing nothing cannot be mistaken for one with a fix.
             return
 
+        data = clean_tpv(data)
         self.status.count("rx")
         self.status.set_input(
             last_observation=time.time(),
@@ -166,56 +201,34 @@ class LincotWorker(pytak.QueueWorker):
         self.status.set_health("degraded", "GNSS receiver has no position fix")
         self.status.write()
 
-    async def get_gps_info(self) -> None:
-        """Get GPS Info data via gpspipe (or GPS_INFO_CMD)."""
-        gpspipe_data: Optional[str] = None
-        gps_data: Optional[str] = None
+    def _poll_failure(self, reason: str) -> bool:
+        self.status.count(reason)
+        self.status.set_health("degraded", reason)
+        self.status.write()
+        return False
+
+    async def get_gps_info(self) -> bool:
+        """Return whether the receiver responded, even if it has no lock."""
         try:
             gpspipe_data = await self._read_gps_output()
         except asyncio.TimeoutError:
             self._logger.warning("GPS command timed out: %s", self.gps_info_cmd)
-            self.status.count("gps_cmd_timeout")
-            self.status.write()
-            return
+            return self._poll_failure("gps_cmd_timeout")
         except OSError as exc:
             self._logger.warning("GPS command failed: %s", exc)
             # Each failure mode gets its own counter: "gpspipe will not run" and
             # "gpsd answers but has no fix" need different fixes, and a single
             # error count would not tell an operator which one they have.
-            self.status.count("gps_cmd_failed")
-            self.status.write()
-            return
+            return self._poll_failure("gps_cmd_failed")
 
-        if not gpspipe_data:
+        if not gpspipe_data.strip():
             self._logger.debug("No output from %s", self.gps_info_cmd)
-            self.status.count("gps_no_output")
-            self.status.write()
-            return
-
-        sky_lines: list = []
-        for line in gpspipe_data.split("\n"):
-            if "TPV" in line:
-                gps_data = line
-            elif "SKY" in line:
-                sky_lines.append(line)
-
-        if not gps_data:
-            self._logger.debug("No TPV record in gpspipe output")
-            self.status.count("no_tpv")
-            self.status.write()
-            return
-
-        self._logger.debug("GPS_INFO=%s", gps_data)
-        try:
-            gps_info = json.loads(gps_data)
-        except json.JSONDecodeError as exc:
-            self._logger.warning("Invalid GPS JSON: %s", exc)
-            self.status.count("bad_json")
-            self.status.write()
-            return
-
-        merge_sky(gps_info, sky_lines)
+            return self._poll_failure("gps_no_output")
+        gps_info, reason = _sample(gpspipe_data)
+        if gps_info is None:
+            return self._poll_failure(reason)
         await self.handle_data(gps_info)
+        return True
 
     async def _read_gps_output(self) -> str:
         """Run the configured GPS command without blocking the event loop.
@@ -240,7 +253,7 @@ class LincotWorker(pytak.QueueWorker):
         )
         try:
             stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout)
-        except asyncio.TimeoutError:
+        except (asyncio.TimeoutError, asyncio.CancelledError):
             try:
                 os.killpg(proc.pid, signal.SIGKILL)
             except ProcessLookupError:
@@ -252,9 +265,9 @@ class LincotWorker(pytak.QueueWorker):
             raise OSError(error or f"command exited {proc.returncode}")
         return stdout.decode("utf-8", errors="replace")
 
-    async def run(self, number_of_iterations=-1) -> None:
+    async def run(self, number_of_iterations: int = -1) -> None:
         """Run worker loop: read position and output CoT."""
-        cot_url: str = self.config.get("COT_URL")
+        cot_url = self.config.get("COT_URL")
         if not cot_url:
             self._logger.error("COT_URL not set, exiting.")
             return
@@ -281,7 +294,8 @@ class LincotWorker(pytak.QueueWorker):
         )
         self.status.write(force=True)
 
-        heartbeat = asyncio.ensure_future(self._heartbeat())
+        heartbeat = asyncio.create_task(self._heartbeat())
+        delay = poll_interval
         try:
             while True:
                 if use_static:
@@ -309,11 +323,15 @@ class LincotWorker(pytak.QueueWorker):
                         cot_url,
                         poll_interval,
                     )
-                    await self.get_gps_info()
+                    if await self.get_gps_info():
+                        delay = poll_interval
+                    else:
+                        delay = min(delay * 2, max(300, poll_interval))
 
-                await asyncio.sleep(poll_interval)
+                await asyncio.sleep(delay)
         finally:
             heartbeat.cancel()
+            await asyncio.gather(heartbeat, return_exceptions=True)
 
     async def _heartbeat(self, interval: float = 5.0) -> None:
         """Keep the status file fresh between polls.
@@ -327,15 +345,21 @@ class LincotWorker(pytak.QueueWorker):
             self.status.write(force=True)
 
 
+SensorPosition = tuple[float, float, float, str, str]
+
+
 class SensorWorker(pytak.QueueWorker):
-    """Periodic sensor CoT heartbeat.
+    """Periodic receiver beacon. Never manufacture a missing coordinate."""
 
-    Position comes from gpsd, then SENSOR_LAT/LON, then STATIC_LAT/LON, then
-    null island.
-    """
+    async def handle_data(self, data: object) -> None:
+        """Queue a validated receiver position, if available."""
+        if isinstance(data, tuple) and len(data) == 5:
+            cot = lincot.gen_sensor_cot(self.config, *data)
+            if cot is not None:
+                await self.put_queue(ET.tostring(cot))
 
-    async def run(self, _=-1) -> None:
-        """Run worker loop: emit sensor beacon CoT at configured interval."""
+    async def run(self, _: int = -1) -> None:
+        """Keep the beacon cadence independent of GPS connection backoff."""
         period = config_number(
             self.config,
             "SENSOR_KEEPALIVE_PERIOD",
@@ -343,54 +367,79 @@ class SensorWorker(pytak.QueueWorker):
             cast=int,
             minimum=1,
         )
-        self._logger.info(
-            "Running SensorWorker (period=%ds, gpsd=%s)", period, _gpsd is not None)
         while True:
-            lat, lon, hae, ce, le = await self._get_position()
-            cot = lincot.gen_sensor_cot(self.config, lat, lon, hae, ce, le)
-            if cot is not None:
-                await self.put_queue(ET.tostring(cot))
+            await self.handle_data(await self._get_position())
             await asyncio.sleep(period)
 
-    async def _get_position(self):
-        """Resolve sensor position: gpsd → SENSOR_* → STATIC_* → null island."""
-        if _gpsd is not None:
+    _retry_at = 0.0
+    _backoff = 1
+
+    async def _get_position(self) -> Optional[SensorPosition]:
+        """Resolve sensor position: local gpsd, SENSOR_* pair, then STATIC_* pair."""
+        enabled = str(self.config.get("SENSOR_GPSD", _GPSD_DEFAULT)).lower()
+        if enabled in ("1", "true", "yes", "on") and time.monotonic() >= self._retry_at:
+            timeout = config_number(
+                self.config, "GPS_INFO_TIMEOUT", 15.0, minimum=0.001
+            )
             try:
-                result = await asyncio.to_thread(self._poll_gpsd)
+                result = await asyncio.wait_for(self._poll_gpsd(), timeout)
+            except (asyncio.TimeoutError, OSError, ValueError, RecursionError) as exc:
+                self._logger.debug("gpsd unavailable: %s", exc)
+                self._retry_at = time.monotonic() + self._backoff
+                self._backoff = min(self._backoff * 2, 300)
+            else:
+                self._backoff = 1
                 if result is not None:
                     return result
-            except Exception as exc:
-                self._logger.debug("gpsd unavailable: %s", exc)
-        sensor_set = any(
-            config_number(self.config, key, None) is not None
-            for key in ("SENSOR_LAT", "SENSOR_LON")
-        )
-        prefix = "SENSOR"
-        if not sensor_set and static_tpv(self.config):
-            # A fixed site without a usable SENSOR_* position: put the receiver
-            # marker with the host, not at null island.
-            prefix = "STATIC"
-        lat = config_number(self.config, f"{prefix}_LAT", lincot.DEFAULT_SENSOR_LAT)
-        lon = config_number(self.config, f"{prefix}_LON", lincot.DEFAULT_SENSOR_LON)
-        hae = config_number(self.config, f"{prefix}_HAE", lincot.DEFAULT_SENSOR_HAE)
-        return lat, lon, hae, "9999999.0", "9999999.0"
 
-    @staticmethod
-    def _poll_gpsd():
-        """Poll gpsd for current position. Returns None if fix is unavailable."""
-        _gpsd.connect()
-        packet = _gpsd.get_current()
-        if packet.mode < 2:
-            return None
+        for prefix in ("SENSOR", "STATIC"):
+            coords = coordinates(
+                self.config.get(f"{prefix}_LAT"), self.config.get(f"{prefix}_LON")
+            )
+            if coords is not None:
+                hae = config_number(
+                    self.config, f"{prefix}_HAE", lincot.DEFAULT_SENSOR_HAE
+                )
+                return *coords, hae, UNKNOWN, UNKNOWN
+        return None
+
+    async def _poll_gpsd(self) -> Optional[SensorPosition]:
+        """Read one local GPSd POLL, closing the stream even on cancellation."""
+        reader, writer = await asyncio.open_connection("127.0.0.1", 2947)
         try:
-            lat, lon = packet.position()
-        except Exception:
-            return None
-        try:
-            hae = packet.altitude()
-        except Exception:
-            hae = 0.0
-        error = getattr(packet, "error", None) or {}
-        ce = str(first_present(error.get("x"), "9999999.0"))
-        le = str(first_present(error.get("v"), "9999999.0"))
-        return lat, lon, hae, ce, le
+            writer.write(b'?WATCH={"enable":true};\n')
+            await writer.drain()
+            while line := await reader.readline():
+                report = json.loads(line)
+                if not isinstance(report, dict):
+                    continue
+                if report.get("class") == "WATCH":
+                    writer.write(b"?POLL;\n")
+                    await writer.drain()
+                if report.get("class") != "POLL":
+                    continue
+                reports = report.get("tpv")
+                if (
+                    not report.get("active")
+                    or not isinstance(reports, list)
+                    or not reports
+                ):
+                    return None
+                tpv = reports[-1]
+                if (
+                    not isinstance(tpv, dict)
+                    or tpv.get("class") != "TPV"
+                    or not current_fix(tpv, self.config)
+                ):
+                    return None
+                coords = coordinates(tpv.get("lat"), tpv.get("lon"))
+                if coords is None:
+                    return None
+                data = clean_tpv(tpv)
+                hae = first_present(data.get("altHAE"), data.get("altMSL"), UNKNOWN)
+                ce = first_present(data.get("eph"), data.get("epx"), UNKNOWN)
+                return *coords, float(hae), str(ce), str(data.get("epv", UNKNOWN))
+            raise OSError("gpsd closed before POLL")
+        finally:
+            writer.close()
+            await writer.wait_closed()

@@ -40,7 +40,10 @@ def test_get_cockpit_url_uses_host_ip(monkeypatch):
 def test_get_cockpit_url_replaces_localhost_override(monkeypatch):
     """Configured localhost Cockpit URLs are rewritten to the host IP."""
     monkeypatch.setattr("lincot.remarks.get_host_ip", lambda: "10.0.0.5")
-    assert get_cockpit_url({"COCKPIT_URL": "http://localhost:9090"}) == "http://10.0.0.5:9090/"
+    assert (
+        get_cockpit_url({"COCKPIT_URL": "http://localhost:9090"})
+        == "http://10.0.0.5:9090/"
+    )
 
 
 def test_get_cockpit_url_keeps_explicit_override():

@@ -19,13 +19,13 @@
 """LINCOT Function Tests."""
 
 import xml.etree.ElementTree as ET
+from datetime import datetime, timezone
 from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
-import pytak
-import lincot
 
+import lincot
 from lincot.functions import (
     gpspipe_to_cot,
     position_to_cot_xml,
@@ -34,15 +34,6 @@ from lincot.functions import (
 from lincot.identity import get_callsign, get_uid
 from lincot.position import static_position_configured, static_tpv
 
-if not hasattr(pytak, "truncate_float"):
-
-    def _truncate_float(value):
-        whole, fraction = str(value).split(".", 1)
-        fraction = fraction[:4].rstrip("0")
-        return whole if not fraction else f"{whole}.{fraction}"
-
-    pytak.truncate_float = _truncate_float
-
 
 @pytest.fixture
 def sample_gps_info():
@@ -50,7 +41,7 @@ def sample_gps_info():
         "class": "TPV",
         "device": "/dev/ttyACM0",
         "mode": 3,
-        "time": "2023-06-14T17:32:03.000Z",
+        "time": datetime.now(timezone.utc).isoformat(),
         "lat": 37.760050100,
         "lon": -122.497702900,
         "altHAE": 20.6260,
@@ -83,9 +74,10 @@ def test_sensor_beacon_switch(value):
 def test_create_tasks_can_omit_sensor_beacon():
     """Disabling the receiver beacon keeps the host beacon enabled."""
     clitool = SimpleNamespace(tx_queue=object())
-    with patch.object(lincot, "LincotWorker", return_value="host"), patch.object(
-        lincot, "SensorWorker", return_value="receiver"
-    ) as sensor_worker:
+    with (
+        patch.object(lincot, "LincotWorker", return_value="host"),
+        patch.object(lincot, "SensorWorker", return_value="receiver") as sensor_worker,
+    ):
         tasks = lincot.functions.create_tasks({"SENSOR_BEACON": "0"}, clitool)
     assert tasks == {"host"}
     sensor_worker.assert_not_called()
@@ -168,7 +160,9 @@ def test_cot_detail_xml_cmd(sample_gps_info, sample_config, tmp_path):
     assert aryaos.findall("host")[0].attrib["name"] == "edge-node-1"
 
 
-def test_cot_detail_xml_cmd_ignores_invalid_xml(sample_gps_info, sample_config, tmp_path):
+def test_cot_detail_xml_cmd_ignores_invalid_xml(
+    sample_gps_info, sample_config, tmp_path
+):
     """Invalid dynamic XML output should not prevent normal CoT generation."""
     script = tmp_path / "detail.sh"
     script.write_text("#!/bin/sh\necho '<aryaos><broken></aryaos>'\n", encoding="utf-8")

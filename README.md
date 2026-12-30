@@ -46,12 +46,27 @@ STATIC_LON = -122.0
 ## Features
 
 - **Identity:** callsign defaults to hostname; CoT UID defaults to `/etc/machine-id`
-- **Position:** gpsd (`gpspipe --json`) or static lat/lon
+- **Position:** gpsd (`gpspipe --json`), checksummed NMEA GGA/RMC via a finite reader, or static lat/lon
 - **CoT detail:** remarks with Cockpit/SSH/TAK connect info; `<link>` to Cockpit URL; `<__gps>` fix/satellite/HDOP detail
 - **Receiver beacon:** optional separate `a-f-G-E-S-E` marker for the GPS receiver (`SENSOR_BEACON=0` to disable)
 - **Runtime status:** `/run/lincot/status.json` tells a searching GPS from a dead one
 - **PyTAK transports:** UDP multicast, TCP, TLS, data packages, and more
 - **Cockpit UI:** optional [cockpit-lincot](https://github.com/snstac/cockpit-lincot) plugin for `/etc/default/lincot`
+
+## Offline development checks
+
+Install the test extra once, then run the same checks as CI:
+
+```sh
+python3 -m pip install -e '.[test]'
+ruff check
+ruff format --check
+mypy
+pytest
+```
+
+Tests block IP sockets and use synthetic reports and an in-memory PyTAK queue.
+No GPS device, gpsd daemon or TAK server is needed.
 
 ## Documentation
 

@@ -20,7 +20,7 @@ Cockpit plugin). Its counters tell failure modes apart:
 |---------|---------|
 | `rx` | TPV reports handled |
 | `emitted` | Position CoT events sent |
-| `no_fix` | gpsd answered but the receiver has no fix (common indoors) |
+| `no_fix` | No usable fix. Check lock, coordinates, UTC clock and `GPS_MAX_AGE` |
 | `gps_cmd_failed` | `GPS_INFO_CMD` would not run |
 | `gps_cmd_timeout` | `GPS_INFO_CMD` exceeded `GPS_INFO_TIMEOUT` |
 | `gps_no_output` | Command ran but printed nothing |
@@ -36,13 +36,11 @@ No status file at all usually means an old pytak without `StatusWriter`
 A numeric setting was empty or not a number and the default was used. Fix the
 value in `/etc/default/lincot` or the config file.
 
-## Receiver marker at 0, 0 (null island)
+## Missing receiver marker
 
-The receiver beacon had no gpsd fix and no `SENSOR_LAT`/`SENSOR_LON` or
-`STATIC_LAT`/`STATIC_LON`. Set one of them, install `gpsd-py3`
-(`python3 -m pip install gpsd-py3`; Debian's `python3-gps` is a different
-module), or disable
-it with `SENSOR_BEACON=0`.
+LinCoT no longer reports `0,0` when a receiver position is missing. Enable
+`SENSOR_GPSD=1` for a local gpsd, or configure a complete `SENSOR_LAT`/`SENSOR_LON`
+or `STATIC_LAT`/`STATIC_LON` pair. Existing markers remain until their CoT stale time.
 
 ## Satellite counts missing from CoT
 

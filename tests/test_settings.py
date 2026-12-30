@@ -35,6 +35,11 @@ def test_valid_values_are_cast():
     assert config_number({"X": 3}, "X", 1, cast=int) == 3
 
 
+@pytest.mark.parametrize("value", ["NaN", "inf", "-Infinity", "1e999"])
+def test_nonfinite_timeout_uses_default(value):
+    assert config_number({"X": value}, "X", 15.0) == 15.0
+
+
 def test_invalid_value_returns_default_and_warns(caplog):
     assert config_number({"X": "abc"}, "X", 7, cast=int) == 7
     assert "Ignoring invalid X" in caplog.text
