@@ -1,7 +1,9 @@
-pytest-asyncio
+pytest
 pytest-cov
-pylint
-flake8
-black
+pytest-socket
+ruff
+mypy>=1.14
+types-defusedxml
 cryptography
+aiohttp
 pyyaml

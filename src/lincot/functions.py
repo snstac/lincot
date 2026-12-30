@@ -16,21 +16,33 @@
 
 """LINCOT functions for parsing position data and generating Cursor on Target."""
 
-from configparser import SectionProxy
 import math
+import re
 import shlex
 import subprocess
-from typing import Optional, Union
 import xml.etree.ElementTree as ET
+from configparser import SectionProxy
+from typing import Optional, Union
 from xml.etree.ElementTree import Element
 
 import pytak
+from defusedxml import ElementTree as safe_xml
+from defusedxml.common import DefusedXmlException
 
 import lincot
 from lincot.identity import get_callsign, get_uid
-from lincot.position import first_present, static_position_configured
-from lincot.settings import config_number
+from lincot.position import (
+    UNKNOWN,
+    clean_tpv,
+    coordinates,
+    current_fix,
+    finite,
+    first_present,
+    fix_kind,
+    static_position_configured,
+)
 from lincot.remarks import build_remarks, get_cockpit_url
+from lincot.settings import config_number
 
 
 def sensor_beacon_enabled(config: Union[dict, SectionProxy]) -> bool:
@@ -47,13 +59,12 @@ def _detail_children_from_command(
     command = str(config.get("COT_DETAIL_XML_CMD") or "").strip()
     if not command:
         return []
-    try:
-        timeout = float(
-            config.get("COT_DETAIL_XML_CMD_TIMEOUT")
-            or lincot.DEFAULT_COT_DETAIL_XML_CMD_TIMEOUT
-        )
-    except (TypeError, ValueError):
-        timeout = lincot.DEFAULT_COT_DETAIL_XML_CMD_TIMEOUT
+    timeout = config_number(
+        config,
+        "COT_DETAIL_XML_CMD_TIMEOUT",
+        lincot.DEFAULT_COT_DETAIL_XML_CMD_TIMEOUT,
+        minimum=0.001,
+    )
     try:
         run = subprocess.run(
             shlex.split(command),
@@ -67,18 +78,39 @@ def _detail_children_from_command(
     if run.returncode != 0:
         return []
     xml_text = (run.stdout or "").strip()
-    if not xml_text:
+    if not xml_text or len(xml_text) > 65536:
         return []
     try:
-        wrapper = ET.fromstring(f"<detail-fragment>{xml_text}</detail-fragment>")
-    except ET.ParseError:
+        wrapper = safe_xml.fromstring(
+            "<detail-fragment>" + xml_text + "</detail-fragment>", forbid_dtd=True
+        )
+    except (ET.ParseError, DefusedXmlException):
         return []
-    return list(wrapper)
+    # ElementTree serializes recursively. Do not let a hook exhaust the stack.
+    level = [wrapper]
+    for _ in range(32):
+        level = [child for node in level for child in node]
+        if not level:
+            return list(wrapper)
+    return []
+
+
+_INVALID_XML = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\ud800-\udfff\ufffe\uffff]")
+
+
+def _clean_event(event: Element) -> Element:
+    """ElementTree escapes markup, but does not reject XML 1.0 control characters."""
+    for node in event.iter():
+        if node.text:
+            node.text = _INVALID_XML.sub("", node.text)
+        for name, value in node.items():
+            node.set(name, _INVALID_XML.sub("", str(value)))
+    return event
 
 
 def create_tasks(config: Union[dict, SectionProxy], clitool: pytak.CLITool) -> set:
     """Bootstrap coroutine tasks for this PyTAK application."""
-    tasks = {lincot.LincotWorker(clitool.tx_queue, config)}
+    tasks: set[pytak.QueueWorker] = {lincot.LincotWorker(clitool.tx_queue, config)}
     if sensor_beacon_enabled(config):
         tasks.add(lincot.SensorWorker(clitool.tx_queue, config))
     return tasks
@@ -95,7 +127,9 @@ def _horizontal_error(gps_info: dict) -> str:
     if gps_info.get("eph") is not None:
         return str(gps_info.get("eph"))
     try:
-        return str(math.hypot(float(gps_info["epx"]), float(gps_info["epy"])))
+        return str(
+            first_present(finite(math.hypot(gps_info["epx"], gps_info["epy"])), UNKNOWN)
+        )
     except (KeyError, TypeError, ValueError):
         return "9999999.0"
 
@@ -115,13 +149,17 @@ def position_to_cot_xml(
     """Convert a TPV position dict to a Cursor on Target event."""
     config = config or {}
 
-    if gps_info.get("class") != "TPV":
+    if not isinstance(gps_info, dict) or gps_info.get("class") != "TPV":
         return None
 
-    lat = gps_info.get("lat")
-    lon = gps_info.get("lon")
-    if lat is None or lon is None:
+    coords = coordinates(gps_info.get("lat"), gps_info.get("lon"))
+    if coords is None:
         return None
+    lat, lon = coords
+    position_source = _position_source(config)
+    if position_source != "static" and not current_fix(gps_info, config):
+        return None
+    gps_info = clean_tpv(gps_info)
 
     cot_type: str = str(config.get("COT_TYPE") or lincot.DEFAULT_COT_TYPE)
     cot_stale: int = config_number(
@@ -129,7 +167,6 @@ def position_to_cot_xml(
     )
     cot_callsign: str = get_callsign(config)
     uid: str = get_uid(config)
-    position_source = _position_source(config)
     cockpit_url = get_cockpit_url(config)
 
     point = pytak.cot_point(
@@ -154,7 +191,7 @@ def position_to_cot_xml(
 
     # CoT precisionlocation tells TAK clients the fix is GPS-derived; __gps carries
     # nerdy detail (fix type, sats used/seen, HDOP) for operators who want it.
-    fix = {2: "2D", 3: "3D"}.get(gps_info.get("mode"), "none")
+    fix = fix_kind(gps_info)
     precisionlocation = Element("precisionlocation")
     precisionlocation.set("geopointsrc", "GPS" if position_source == "gpsd" else "USER")
     precisionlocation.set("altsrc", "GPS" if position_source == "gpsd" else "USER")
@@ -191,7 +228,7 @@ def position_to_cot_xml(
         detail.append(child)
     detail.append(link)
 
-    return pytak.cot_event(
+    event = pytak.cot_event(
         uid=uid,
         cot_type=cot_type,
         stale=cot_stale,
@@ -199,6 +236,7 @@ def position_to_cot_xml(
         detail=detail,
         access=config.get("COT_ACCESS", pytak.DEFAULT_COT_ACCESS),
     )
+    return _clean_event(event)
 
 
 def position_to_cot(
@@ -230,14 +268,19 @@ def gpspipe_to_cot(
 
 
 def gen_sensor_cot(
-    config=None,
+    config: Union[dict, SectionProxy, None] = None,
     lat: float = 0.0,
     lon: float = 0.0,
     hae: float = 0.0,
     ce: str = "9999999.0",
     le: str = "9999999.0",
-):
+) -> Optional[Element]:
     """Generate a periodic sensor beacon CoT (a-f-G-E-S-E)."""
+    coords = coordinates(lat, lon)
+    if coords is None:
+        return None
+    lat, lon = coords
+    errors = clean_tpv({"eph": ce, "epv": le})
     config = config or {}
     sensor_id = config.get("SENSOR_ID") or lincot.DEFAULT_SENSOR_ID
     cot_type = config.get("SENSOR_COT_TYPE") or lincot.DEFAULT_SENSOR_COT_TYPE
@@ -258,15 +301,16 @@ def gen_sensor_cot(
 
     detail = pytak.cot_detail(contact, sensor_elem)
 
-    return pytak.cot_event(
+    event = pytak.cot_event(
         lat=lat,
         lon=lon,
-        hae=str(hae),
-        ce=ce,
-        le=le,
+        hae=str(first_present(finite(hae), UNKNOWN)),
+        ce=_horizontal_error(errors),
+        le=_vertical_error(errors),
         uid=f"SENSOR.{sensor_id}",
         cot_type=cot_type,
         stale=cot_stale,
         detail=detail,
         access=config.get("COT_ACCESS", pytak.DEFAULT_COT_ACCESS),
     )
+    return _clean_event(event)

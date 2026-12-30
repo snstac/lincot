@@ -23,9 +23,7 @@ import pytest
 
 from lincot import network
 
-ROUTE_HEADER = (
-    "Iface\tDestination\tGateway\tFlags\tRefCnt\tUse\tMetric\tMask\tMTU\n"
-)
+ROUTE_HEADER = "Iface\tDestination\tGateway\tFlags\tRefCnt\tUse\tMetric\tMask\tMTU\n"
 
 
 class FakeSocket:
@@ -184,9 +182,7 @@ def test_interface_ipv4_oserror(monkeypatch, linux):
 def test_interface_ipv4_loopback(monkeypatch, linux):
     """Loopback interface addresses are rejected."""
     monkeypatch.setattr("lincot.network.socket.socket", lambda *a: FakeSocket())
-    monkeypatch.setattr(
-        "lincot.network.fcntl.ioctl", lambda *a: _packed("127.0.0.1")
-    )
+    monkeypatch.setattr("lincot.network.fcntl.ioctl", lambda *a: _packed("127.0.0.1"))
     assert network._interface_ipv4("lo") is None
 
 

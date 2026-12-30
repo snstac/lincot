@@ -16,12 +16,20 @@
 
 """LINCOT Command Line."""
 
+import signal
+
 import pytak
 
 
 def main() -> None:
-    """CLI tool boilerplate."""
-    pytak.cli(__package__ or __name__.split(".", maxsplit=1)[0])
+    """Let systemd stop the gateway through the same cleanup path as Ctrl-C."""
+    previous = signal.signal(signal.SIGTERM, signal.default_int_handler)
+    try:
+        pytak.cli(__package__ or __name__.split(".", maxsplit=1)[0])
+    except KeyboardInterrupt:
+        pass
+    finally:
+        signal.signal(signal.SIGTERM, previous)
 
 
 if __name__ == "__main__":

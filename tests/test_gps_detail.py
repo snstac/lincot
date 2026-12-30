@@ -1,7 +1,5 @@
 """Tests for nerdy GPS detail in the LINCOT position CoT."""
 
-import xml.etree.ElementTree as ET
-
 from lincot.functions import position_to_cot_xml
 
 
@@ -41,9 +39,8 @@ def test_position_cot_has_gps_detail():
     assert "8/11 sats" in remarks.text
 
 
-def test_no_fix_marks_none():
+def test_lost_lock_suppresses_residual_coordinates():
     tpv = _tpv()
     tpv["mode"] = 1
     event = position_to_cot_xml(tpv, {})
-    gps = event.find(".//__gps")
-    assert gps is not None and gps.get("fix") == "none"
+    assert event is None

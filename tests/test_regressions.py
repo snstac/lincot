@@ -59,7 +59,7 @@ async def _noop_put(_event):
 
 @pytest.fixture
 def no_gpsd(monkeypatch):
-    monkeypatch.setattr(classes, "_gpsd", None)
+    monkeypatch.setattr(classes, "_GPSD_DEFAULT", False)
 
 
 # -- empty or invalid numeric settings fall back to defaults -----------------
@@ -137,19 +137,18 @@ def test_sensor_lat_lon_bad_value_falls_back(no_gpsd):
     worker = _sensor_worker(
         {"SENSOR_LAT": "north", "SENSOR_LON": "", "SENSOR_HAE": "x"}
     )
-    lat, lon, hae, _ce, _le = asyncio.run(worker._get_position())
-    assert (lat, lon, hae) == (0.0, 0.0, 0.0)
+    assert asyncio.run(worker._get_position()) is None
 
 
 @pytest.mark.parametrize("value", ["", "abc"])
 def test_cot_stale_bad_value_uses_default(value):
-    tpv = {"class": "TPV", "lat": 1.0, "lon": 2.0}
+    tpv = {"class": "TPV", "mode": 2, "lat": 1.0, "lon": 2.0}
     assert position_to_cot_xml(tpv, {"COT_STALE": value}) is not None
-    assert gen_sensor_cot({"COT_STALE": value}) is not None
+    assert gen_sensor_cot({"COT_STALE": value}, 1, 2) is not None
 
 
 def test_empty_sensor_id_uses_default():
-    cot = gen_sensor_cot({"SENSOR_ID": "", "SENSOR_CALLSIGN": ""})
+    cot = gen_sensor_cot({"SENSOR_ID": "", "SENSOR_CALLSIGN": ""}, 1, 2)
     assert cot.get("uid") == f"SENSOR.{lincot.DEFAULT_SENSOR_ID}"
     assert cot.find(".//contact").get("callsign") == lincot.DEFAULT_SENSOR_ID
 
@@ -233,47 +232,16 @@ def test_status_records_zero_altitude():
     worker = _lincot_worker({})
     worker.status.record = lambda **kw: recorded.update(kw)
     worker.put_queue = _noop_put
-    tpv = {"class": "TPV", "mode": 3, "lat": 1.0, "lon": 2.0, "altHAE": 0.0,
-           "altMSL": 31.0}
+    tpv = {
+        "class": "TPV",
+        "mode": 3,
+        "lat": 1.0,
+        "lon": 2.0,
+        "altHAE": 0.0,
+        "altMSL": 31.0,
+    }
     asyncio.run(worker.handle_data(tpv))
     assert recorded["alt"] == 0.0
-
-
-# -- receiver beacon gpsd accuracy ------------------------------------------
-
-
-class _Packet:
-    mode = 3
-
-    def __init__(self, error):
-        self.error = error
-
-    def position(self):
-        return 1.0, 2.0
-
-    def altitude(self):
-        return 3.0
-
-
-def _fake_gpsd(packet):
-    return type(
-        "FakeGpsd", (), {"connect": staticmethod(lambda: None),
-                         "get_current": staticmethod(lambda: packet)}
-    )
-
-
-def test_poll_gpsd_tolerates_error_none(monkeypatch):
-    """gpsd-py3 can leave error unset; that must not discard a valid fix."""
-    monkeypatch.setattr(classes, "_gpsd", _fake_gpsd(_Packet(None)))
-    assert classes.SensorWorker._poll_gpsd() == (
-        1.0, 2.0, 3.0, "9999999.0", "9999999.0"
-    )
-
-
-def test_poll_gpsd_keeps_zero_error(monkeypatch):
-    monkeypatch.setattr(classes, "_gpsd", _fake_gpsd(_Packet({"x": 0.0, "v": 0})))
-    _lat, _lon, _hae, ce, le = classes.SensorWorker._poll_gpsd()
-    assert (ce, le) == ("0.0", "0")
 
 
 # -- review follow-ups ------------------------------------------------------
@@ -287,9 +255,9 @@ def test_missing_altitude_is_blank_not_none():
 
 def test_numeric_dict_values_still_accepted():
     """Library callers passing real numbers must keep working (int(7200.0))."""
-    tpv = {"class": "TPV", "lat": 1.0, "lon": 2.0}
+    tpv = {"class": "TPV", "mode": 2, "lat": 1.0, "lon": 2.0}
     event = position_to_cot_xml(tpv, {"COT_STALE": 7200.0})
-    sensor = gen_sensor_cot({"COT_STALE": 7200.0})
+    sensor = gen_sensor_cot({"COT_STALE": 7200.0}, 1, 2)
     for cot in (event, sensor):
         assert cot.get("stale") > cot.get("start")
     from lincot.settings import config_number
@@ -297,12 +265,12 @@ def test_numeric_dict_values_still_accepted():
     assert config_number({"X": 7200.0}, "X", 1, cast=int) == 7200
 
 
-def test_partial_sensor_position_beats_static(no_gpsd):
+def test_partial_sensor_position_uses_complete_static_pair(no_gpsd):
     worker = _sensor_worker(
         {"SENSOR_LAT": "1.0", "STATIC_LAT": "45.0", "STATIC_LON": "-122.0"}
     )
     lat, lon, _hae, _ce, _le = asyncio.run(worker._get_position())
-    assert (lat, lon) == (1.0, 0.0)
+    assert (lat, lon) == (45.0, -122.0)
 
 
 def test_invalid_sensor_position_falls_back_to_static(no_gpsd):

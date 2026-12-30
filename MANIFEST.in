@@ -1,3 +1,4 @@
 include README.md LICENSE src/lincot/VERSION
 recursive-include docs/media *
 graft src
+global-exclude *.py[cod]

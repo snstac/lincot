@@ -22,9 +22,10 @@ subprocess, gpsd, network or /run writes.
 """
 
 import asyncio
+import json
 import logging
-import types
 import xml.etree.ElementTree as ET
+from unittest.mock import AsyncMock, Mock, call
 
 import pytest
 
@@ -250,6 +251,7 @@ def test_run_gpsd_mode_polls_then_sleeps_and_cancels_heartbeat(monkeypatch):
 
     async def _get_gps_info():
         calls.append("gps")
+        return True
 
     async def _heartbeat(*_args, **_kwargs):
         state["started"] = True
@@ -285,6 +287,66 @@ def test_run_gpsd_mode_polls_then_sleeps_and_cancels_heartbeat(monkeypatch):
     assert state == {"started": True, "cancelled": True}
 
 
+def test_reconnect_backoff_caps_and_resets_on_searching_receiver(monkeypatch):
+    worker = _lincot_worker({"COT_URL": "udp://example:1", "POLL_INTERVAL": "61"})
+    responses = [
+        OSError(),
+        asyncio.TimeoutError(),
+        "",
+        "not json",
+        '{"class":"TPV","mode":1}',
+        OSError(),
+    ]
+    monkeypatch.setattr(worker, "_read_gps_output", AsyncMock(side_effect=responses))
+    monkeypatch.setattr(worker, "_heartbeat", AsyncMock())
+    delays = []
+
+    async def sleep(seconds):
+        delays.append(seconds)
+        if len(delays) == len(responses):
+            raise _StopLoop
+
+    monkeypatch.setattr(asyncio, "sleep", sleep)
+    with pytest.raises(_StopLoop):
+        asyncio.run(worker.run())
+    assert delays == [122, 244, 300, 300, 61, 122]
+
+
+def test_cancel_blocked_command_reaps_process_and_heartbeat(monkeypatch):
+    async def drive():
+        worker = _lincot_worker({"COT_URL": "udp://example:1"})
+        started = asyncio.Event()
+        finished = asyncio.Event()
+        killed = Mock()
+
+        async def communicate():
+            if killed.called:
+                return b"", b""
+            started.set()
+            await asyncio.Event().wait()
+
+        async def heartbeat():
+            try:
+                await asyncio.Event().wait()
+            finally:
+                finished.set()
+
+        proc = Mock(pid=1234, communicate=AsyncMock(side_effect=communicate))
+        _patch_subprocess(monkeypatch, proc)
+        monkeypatch.setattr(classes.os, "killpg", killed)
+        monkeypatch.setattr(worker, "_heartbeat", heartbeat)
+        task = asyncio.create_task(worker.run())
+        await asyncio.wait_for(started.wait(), 1)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        killed.assert_called_once_with(proc.pid, classes.signal.SIGKILL)
+        assert proc.communicate.await_count == 2
+        assert finished.is_set()
+
+    asyncio.run(drive())
+
+
 # -- SensorWorker ------------------------------------------------------------
 
 
@@ -301,9 +363,7 @@ def test_sensor_run_puts_serialized_cot(monkeypatch):
 
     worker.put_queue = _put
     monkeypatch.setattr(worker, "_get_position", _position)
-    monkeypatch.setattr(
-        classes.lincot, "gen_sensor_cot", lambda config, *pos: cot
-    )
+    monkeypatch.setattr(classes.lincot, "gen_sensor_cot", lambda config, *pos: cot)
     monkeypatch.setattr(classes.asyncio, "sleep", _stop_sleep)
     with pytest.raises(_StopLoop):
         asyncio.run(worker.run())
@@ -330,92 +390,110 @@ def test_sensor_run_skips_none_cot(monkeypatch):
 
 
 @pytest.fixture
-def fake_gpsd(monkeypatch):
-    module = types.SimpleNamespace()
-    monkeypatch.setattr(classes, "_gpsd", module)
-    return module
+def gpsd_stream(monkeypatch):
+    """Serve protocol replies without opening a TCP socket."""
+    writer = Mock(drain=AsyncMock(), wait_closed=AsyncMock())
+
+    def serve(*lines):
+        reader = Mock(readline=AsyncMock(side_effect=[*lines, b""]))
+        connect = AsyncMock(return_value=(reader, writer))
+        monkeypatch.setattr(asyncio, "open_connection", connect)
+        return writer
+
+    monkeypatch.setattr(classes, "_GPSD_DEFAULT", True)
+    return serve
 
 
-def test_get_position_uses_gpsd_result(monkeypatch, fake_gpsd):
-    worker = _sensor_worker()
-    fix = (1.0, 2.0, 3.0, "4.0", "5.0")
-    monkeypatch.setattr(classes.SensorWorker, "_poll_gpsd", staticmethod(lambda: fix))
-    assert asyncio.run(worker._get_position()) == fix
+def _poll(**fields):
+    tpv = {"class": "TPV", "mode": 3, "lat": 1.0, "lon": 2.0, "altHAE": 30.0}
+    tpv.update(fields)
+    return json.dumps({"class": "POLL", "active": 1, "tpv": [tpv]}).encode()
 
 
-def test_get_position_falls_back_when_gpsd_has_no_fix(monkeypatch, fake_gpsd):
+@pytest.mark.parametrize(
+    "fields,expected",
+    [
+        ({"epx": 3.2, "epv": 5.1}, (30.0, "3.2", "5.1")),
+        ({"epx": 0.0, "epv": 0}, (30.0, "0.0", "0.0")),
+        ({"epx": None, "epv": None}, (30.0, "9999999.0", "9999999.0")),
+        ({}, (30.0, "9999999.0", "9999999.0")),
+        ({"mode": 2, "epv": 1}, (9999999.0, "9999999.0", "9999999.0")),
+    ],
+)
+def test_receiver_gpsd_fix_and_accuracy(gpsd_stream, fields, expected):
+    writer = gpsd_stream(b'{"class":"VERSION"}', b'{"class":"WATCH"}', _poll(**fields))
+    worker = _sensor_worker({"SENSOR_LAT": "10", "SENSOR_LON": "20"})
+    assert asyncio.run(worker._get_position()) == (1.0, 2.0, *expected)
+    assert writer.write.call_args_list == [
+        call(b'?WATCH={"enable":true};\n'),
+        call(b"?POLL;\n"),
+    ]
+    writer.close.assert_called_once()
+    writer.wait_closed.assert_awaited_once()
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [
+        _poll(mode=1),
+        _poll(mode=0),
+        _poll(lat=None),
+        _poll(lat=0, lon=0),
+        _poll(lon="nan"),
+        _poll(time="2000-01-01T00:00:00Z"),
+        b'{"class":"POLL","active":0}',
+        b'{"class":"POLL","active":1,"tpv":[]}',
+        b'{"class":"POLL","active":1,"tpv":[null]}',
+        b"not json",
+        b"",
+    ],
+)
+def test_receiver_falls_back_on_no_fix_or_broken_stream(gpsd_stream, reply):
     worker = _sensor_worker({"SENSOR_LAT": "10.5", "SENSOR_LON": "20.5"})
-    monkeypatch.setattr(classes.SensorWorker, "_poll_gpsd", staticmethod(lambda: None))
-    lat, lon, _hae, ce, le = asyncio.run(worker._get_position())
-    assert (lat, lon) == (10.5, 20.5)
-    assert ce == le == "9999999.0"
-
-
-def test_get_position_falls_back_when_gpsd_raises(monkeypatch, fake_gpsd):
-    worker = _sensor_worker({"STATIC_LAT": "7.0", "STATIC_LON": "8.0"})
-
-    def _boom():
-        raise ConnectionRefusedError("gpsd down")
-
-    monkeypatch.setattr(classes.SensorWorker, "_poll_gpsd", staticmethod(_boom))
-    lat, lon, _hae, ce, le = asyncio.run(worker._get_position())
-    # No SENSOR_* position, so the static host position is used.
-    assert (lat, lon) == (7.0, 8.0)
-    assert ce == le == "9999999.0"
-
-
-class _Packet:
-    def __init__(self, mode=3, position=(1.0, 2.0), alt=30.0, error=None):
-        self.mode = mode
-        self._position = position
-        self._alt = alt
-        if error is not None:
-            self.error = error
-
-    def position(self):
-        if isinstance(self._position, Exception):
-            raise self._position
-        return self._position
-
-    def altitude(self):
-        if isinstance(self._alt, Exception):
-            raise self._alt
-        return self._alt
-
-
-def _serve(fake_gpsd, packet):
-    connects = []
-    fake_gpsd.connect = lambda: connects.append(True)
-    fake_gpsd.get_current = lambda: packet
-    return connects
-
-
-def test_poll_gpsd_no_fix_returns_none(fake_gpsd):
-    connects = _serve(fake_gpsd, _Packet(mode=1))
-    assert classes.SensorWorker._poll_gpsd() is None
-    assert connects == [True]
-
-
-def test_poll_gpsd_position_error_returns_none(fake_gpsd):
-    _serve(fake_gpsd, _Packet(position=RuntimeError("no fix")))
-    assert classes.SensorWorker._poll_gpsd() is None
-
-
-def test_poll_gpsd_altitude_error_uses_zero(fake_gpsd):
-    _serve(fake_gpsd, _Packet(mode=2, alt=RuntimeError("2D only")))
-    assert classes.SensorWorker._poll_gpsd() == (
-        1.0, 2.0, 0.0, "9999999.0", "9999999.0"
+    writer = gpsd_stream(reply)
+    assert asyncio.run(worker._get_position()) == (
+        10.5,
+        20.5,
+        0.0,
+        "9999999.0",
+        "9999999.0",
     )
+    writer.wait_closed.assert_awaited_once()
 
 
-def test_poll_gpsd_reports_error_estimates(fake_gpsd):
-    _serve(fake_gpsd, _Packet(error={"x": 3.2, "v": 5.1}))
-    assert classes.SensorWorker._poll_gpsd() == (1.0, 2.0, 30.0, "3.2", "5.1")
+def test_receiver_connection_backoff_and_reset(monkeypatch):
+    worker = _sensor_worker({"SENSOR_GPSD": "1", "STATIC_LAT": "7", "STATIC_LON": "8"})
+    poll = AsyncMock(side_effect=[ConnectionRefusedError(), OSError(), None])
+    monkeypatch.setattr(worker, "_poll_gpsd", poll)
+    clock = Mock(return_value=100)
+    monkeypatch.setattr(classes, "time", Mock(monotonic=clock))
+    for now, attempts in [(100, 1), (100.5, 1), (101, 2), (102, 2), (103, 3)]:
+        clock.return_value = now
+        assert asyncio.run(worker._get_position())[:2] == (7, 8)
+        assert poll.await_count == attempts
+    assert worker._backoff == 1
 
 
-def test_poll_gpsd_missing_error_attribute_uses_sentinel(fake_gpsd):
-    packet = _Packet()
-    assert not hasattr(packet, "error")
-    _serve(fake_gpsd, packet)
-    _lat, _lon, _hae, ce, le = classes.SensorWorker._poll_gpsd()
-    assert ce == le == "9999999.0"
+def test_cancel_blocked_receiver_closes_socket(monkeypatch):
+    async def drive():
+        started = asyncio.Event()
+
+        async def blocked():
+            started.set()
+            await asyncio.Event().wait()
+
+        writer = Mock(drain=AsyncMock(), wait_closed=AsyncMock())
+        reader = Mock(readline=blocked)
+        monkeypatch.setattr(
+            asyncio, "open_connection", AsyncMock(return_value=(reader, writer))
+        )
+        worker = _sensor_worker({"SENSOR_GPSD": "1"})
+        task = asyncio.create_task(worker.run())
+        await asyncio.wait_for(started.wait(), 1)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        writer.close.assert_called_once()
+        writer.wait_closed.assert_awaited_once()
+
+    asyncio.run(drive())

@@ -28,7 +28,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        python-version: ["3.9", "3.10", "3.11", "3.12"]
+        python-version: ["3.9", "3.10", "3.11", "3.12", "3.13"]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -38,10 +38,10 @@ jobs:
         run: make install_test_requirements
       - name: Install package (editable)
         run: make editable
-      - name: Lint with pylint
-        run: make pylint
-      - name: Lint with flake8
-        run: make flake8
+      - name: Check lint and formatting
+        run: make lint
+      - name: Type-check the gateway
+        run: make mypy
       - name: Test with pytest-cov
         run: make test_cov
 

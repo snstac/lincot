@@ -19,11 +19,14 @@
 from pathlib import Path
 
 __version__ = (
-    Path(__file__).resolve().parent.joinpath("VERSION")
+    Path(__file__)
+    .resolve()
+    .parent.joinpath("VERSION")
     .read_text(encoding="utf-8")
     .strip()
 )
 
+from lincot.classes import LincotWorker, SensorWorker  # noqa: E402,F401
 from lincot.constants import (  # noqa: E402,F401
     DEFAULT_COCKPIT_PORT,
     DEFAULT_COT_DETAIL_XML_CMD_TIMEOUT,
@@ -32,7 +35,6 @@ from lincot.constants import (  # noqa: E402,F401
     DEFAULT_GPS_INFO_CMD,
     DEFAULT_POLL_INTERVAL,
     DEFAULT_REMARKS_EXTRA_CMD_TIMEOUT,
-    DEFAULT_SSH_USER,
     DEFAULT_SENSOR_COT_TYPE,
     DEFAULT_SENSOR_HAE,
     DEFAULT_SENSOR_ID,
@@ -40,6 +42,7 @@ from lincot.constants import (  # noqa: E402,F401
     DEFAULT_SENSOR_LAT,
     DEFAULT_SENSOR_LON,
     DEFAULT_SENSOR_PAYLOAD_TYPE,
+    DEFAULT_SSH_USER,
     MACHINE_ID_PATHS,
 )
 from lincot.functions import (  # noqa: E402,F401
@@ -50,4 +53,3 @@ from lincot.functions import (  # noqa: E402,F401
     position_to_cot,
     position_to_cot_xml,
 )
-from lincot.classes import LincotWorker, SensorWorker  # noqa: E402,F401
